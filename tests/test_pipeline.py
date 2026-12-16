@@ -28,13 +28,18 @@ class PipelineTests(unittest.TestCase):
             con.execute('LOAD spatial')
             con.execute("CREATE TABLE latest_ingest_run AS SELECT 'capture' AS run_id, TIMESTAMPTZ '2026-09-08 00:00:00+00' AS completed_at")
             con.execute("CREATE TABLE interim_areas AS SELECT 'area' AS feature_id, '1' AS source_oid, 'Town' AS municipality, 'Center' AS name, 'downtown_district' AS category, 'Downtown' AS exemption_type, true AS likely_eligible, NULL::BOOLEAN AS zoning_bylaws, false AS drinking_water, true AS sewer_wastewater, NULL::BOOLEAN AS adequate_soils, NULL::GEOMETRY AS geom")
-            con.execute("CREATE TABLE current_features AS SELECT 'town' AS feature_id, 'Town' AS name, 'Town' AS municipality, '001' AS geoid, 'municipality_boundary' AS kind, NULL::VARCHAR AS rpc, NULL::GEOMETRY AS geom")
+            con.execute("CREATE VIEW interim_exemption_areas AS SELECT * FROM interim_areas")
+            con.execute("""CREATE TABLE current_features AS SELECT 'town' AS feature_id, 'Town' AS name, 'Town' AS municipality, '001' AS geoid, 'municipality_boundary' AS kind, NULL::VARCHAR AS rpc, NULL::GEOMETRY AS geom, '{"FIPS6": 1}'::JSON AS raw_properties""")
+            con.execute("""CREATE TABLE census_county_subdivisions AS SELECT '001' AS geoid, '{"AREALAND": 1000000, "AREAWATER": 0}'::JSON AS raw_properties""")
+            con.execute("""CREATE TABLE municipal_planning_status AS SELECT 'plan' AS feature_id,
+                '{"FIPS6": 1, "Municipality": "Town", "TownType": "Town", "Zoning_SubdivisionType": "3", "ZoningLatestAdopt": 1700000000000}'::JSON AS raw_properties,
+                '{"Zoning_SubdivisionType": "Both or unified regs", "TownPlanStatus": "Current"}'::JSON AS decoded_properties""")
             con.execute("UPDATE current_features SET geom=ST_GeomFromText('POLYGON((-73 44,-72.9 44,-72.9 44.1,-73 44.1,-73 44))')")
-            con.execute("INSERT INTO current_features VALUES ('rpc','Region',NULL,NULL,'rpc_boundary','RR',ST_GeomFromText('POLYGON((-74 43,-72 43,-72 45,-74 45,-74 43))'))")
+            con.execute("INSERT INTO current_features VALUES ('rpc','Region',NULL,NULL,'rpc_boundary','RR',ST_GeomFromText('POLYGON((-74 43,-72 43,-72 45,-74 45,-74 43))'),NULL)")
             con.execute("CREATE VIEW municipal_boundaries AS SELECT * FROM current_features WHERE kind='municipality_boundary'")
             con.execute("CREATE VIEW rpc_boundaries AS SELECT * FROM current_features WHERE kind='rpc_boundary'")
             con.execute('CREATE TABLE ingest_sources (run_id VARCHAR, source_id VARCHAR, url VARCHAR)')
-            con.execute('CREATE TABLE current_layers (run_id VARCHAR, source_id VARCHAR, kind VARCHAR)')
+            con.execute('CREATE TABLE current_layers (run_id VARCHAR, source_id VARCHAR, kind VARCHAR, category VARCHAR)')
             con.execute('''CREATE TABLE map_features (run_id VARCHAR, feature_id VARCHAR,
                 source_id VARCHAR, source_oid VARCHAR, layer_id VARCHAR, rpc VARCHAR,
                 name VARCHAR, map_stage VARCHAR, submission_version VARCHAR,
@@ -46,6 +51,7 @@ class PipelineTests(unittest.TestCase):
         prepare(self.db, self.memberships)
         transform.prepare_tier(self.db)
         transform.prepare_housing_growth(self.db)
+        transform.prepare_interim_municipal(self.db)
         export_all(self.db, self.output / 'data', self.memberships)
 
     def test_working_tier_selects_whole_rpc_stage_and_preserves_status_and_null_geometry(self):
@@ -93,7 +99,7 @@ class PipelineTests(unittest.TestCase):
                 return con.execute("SELECT ST_AsWKB(ST_Transform(ST_GeomFromText(?),'EPSG:32145','EPSG:4326',always_xy:=true))",[wkt]).fetchone()[0]
             con.execute('DELETE FROM current_features')
             for geoid,name,x in [('001','West',400000),('002','East',401000)]:
-                con.execute("INSERT INTO current_features VALUES (?,?,?,?,'municipality_boundary','RR',ST_GeomFromWKB(?))",
+                con.execute("INSERT INTO current_features VALUES (?,?,?,?,'municipality_boundary','RR',ST_GeomFromWKB(?),NULL)",
                             [geoid,name,name,geoid,wgs(rectangle(x,150000,x+1000,151000))])
             for fid,stage,shape in [('spill','approved',rectangle(400800,150200,401050,150400)),
                                     ('cross','application',rectangle(400800,150500,401200,150700)),
@@ -157,6 +163,16 @@ class PipelineTests(unittest.TestCase):
             build(self.output)
         self.assertEqual((self.output / 'index.html').read_bytes(), before)
 
+    def test_town_status_joins_land_area_zoning_and_tier1b(self):
+        self.export()
+        document = json.loads((self.output / 'data/town-status.json').read_text())
+        town = document['towns'][0]
+        self.assertEqual((town['municipality'], town['land_area_m2'], town['has_exemption'],
+                          town['status_mapped_tier1b'], town['zoning']['has_zoning'], town['zoning']['match']),
+                         ('Town', 1000000, False, 'neither', True, 'fips6'))
+        manifest = json.loads((self.output / 'data/manifest.json').read_text())
+        self.assertIn('town-status', [d['id'] for d in manifest['datasets']])
+
     def test_housing_export_rejects_stale_preparation_without_publishing(self):
         self.export()
         previous = {p.name: p.read_bytes() for p in (self.output / 'data').iterdir()}
@@ -171,7 +187,7 @@ class PipelineTests(unittest.TestCase):
     def test_housing_source_urls_include_tier_and_boundary_inputs(self):
         with duckdb.connect(str(self.db)) as con:
             con.execute("INSERT INTO ingest_sources VALUES ('capture','flu-source','https://example.test/flu'),('capture','tier-source','https://example.test/tier'),('capture','boundary-source','https://example.test/towns')")
-            con.execute("INSERT INTO current_layers VALUES ('capture','boundary-source','municipality_boundary')")
+            con.execute("INSERT INTO current_layers VALUES ('capture','boundary-source','municipality_boundary','municipality_boundary')")
             document = {'snapshot_id': 'capture', 'inputs_sha256': 'test', 'rules': {'version': 1},
                         'sources': [{'source_id': 'flu-source'}],
                         'tier_sources': [{'source_id': 'tier-source'}], 'audit': {},

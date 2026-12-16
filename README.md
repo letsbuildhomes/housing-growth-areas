@@ -11,7 +11,7 @@ Requires Python 3.9+, `uv`, and GNU Make 4.3+ (grouped output targets). No Node,
 uv sync --locked
 make setup-spatial      # one-time DuckDB extension installation; needs network
 make                    # build from the saved database, without source downloads
-make serve              # preview at http://127.0.0.1:8000
+make serve              # preview at http://localhost:8000
 make test               # Python regression checks
 ```
 
@@ -33,8 +33,8 @@ Missing data produces an error; it never triggers acquisition or sample data.
 | `make clean` / `make rebuild` | Remove / rebuild only `out/dashboard`. |
 | `make test` | Run Python tests under `tests/`. |
 
-`WORKERS=1` through `8` controls capture concurrency (default 4). `HOST` controls
-preview binding (default `127.0.0.1`). Use `make help` or a script's `--help` for
+`WORKERS=1` through `8` controls capture concurrency (default 4). `HOST` and `PORT`
+control preview binding (default `0.0.0.0`, port 8000). Use `make help` or a script's `--help` for
 options. Reuse an existing preview server; after source edits, rebuild and reload.
 Make uses file modification times: unchanged builds skip preparation, exports,
 and HTML. Database, preparation code, configuration, dependency files, and the
@@ -49,6 +49,8 @@ Run `make build`, then upload the contents of `out/dashboard/` to your website
 directory, keeping `index.html` and its `data/` folder together. Paths are relative,
 so publishing in a subdirectory works. CSS, JavaScript, and the logo remain embedded;
 table and map JSON load from `data/`. No backend is required.
+`interim-municipal.json` (exemption area per town) and `town-status.json` (one row
+per town) are exported alongside for analysis; the page does not read them.
 Builds write compact JSON without indentation; enable gzip or Brotli on the web
 server to further reduce download sizes.
 Tier 1B and housing growth display polygons use guarded 0.5 m simplification during export. Detailed
@@ -60,8 +62,8 @@ Preview with `make serve`; opening the HTML directly via `file://` cannot load J
 Polygons and the table work on a local server without internet; optional
 OpenStreetMap tiles need internet.
 
-For preview access from another machine on the network, run
-`make serve HOST=0.0.0.0 PORT=8000` and open `http://<server-network-IP>:8000/`.
+The preview listens on all interfaces, so another machine on the network can open
+`http://<server-network-IP>:8000/`. Use `HOST=127.0.0.1` to keep it local.
 
 ## Vibes deployment
 
@@ -101,7 +103,7 @@ analyze.py   → out/dashboard/data/*.json + index.html
 | [Research reference](docs/research.md) | Source scope, schemas, dated findings, crosswalk decisions, export contract. |
 
 `transform.py --prepare` reads the database without modifying it and regenerates
-the membership, municipal Tier 1B, and housing growth sidecars. `analyze.py` accepts `--export`, `--page`, or `--status`;
+the membership, municipal Tier 1B, housing growth, and interim exemption sidecars. `analyze.py` accepts `--export`, `--page`, or `--status`;
 without a mode it exports and builds. Scripts accept alternate paths through
 `--db`, `--memberships`, and/or `--output` where applicable.
 

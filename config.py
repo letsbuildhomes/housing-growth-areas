@@ -24,6 +24,25 @@ HOUSING_RULES = {'version': 6, **{k: v for k, v in TIER_RULES.items() if k != 'v
                  'reverse_near_complete_fraction': 0.01,
                  'reverse_tolerance_fraction': 0.05,
                  'reverse_tolerance_m2': 1000}
+INTERIM_MUNICIPAL_PATH = DATA_DIR / 'interim-municipal.json'
+# Interim exemption polygons are merged, then split at VCGI town boundaries.
+# A town piece is negligible when it stays within boundary_band_m of the town
+# line (a border edge), is smaller than minimum_part_m2, or is narrower than
+# minimum_width_m everywhere.
+INTERIM_MUNICIPAL_RULES = {
+    'version': 1, 'crs': 'EPSG:32145', 'boundary_band_m': 75,
+    'minimum_part_m2': 4047, 'minimum_width_m': 2,
+    # Which source polygons count as exemption area. Layers I–IV carry the
+    # publisher's likely-eligible flag. The transit buffer (V) has no criteria:
+    # the viewer presents the whole buffer as the exemption area.
+    'qualifying': {
+        'downtown_district': 'likely_eligible',
+        'town_growth_development': 'likely_eligible',
+        'village_center_buffer': 'likely_eligible',
+        'priority_housing_buffer': 'likely_eligible',
+        'transit_buffer': 'whole_layer',
+    },
+}
 
 
 # Publisher value mappings

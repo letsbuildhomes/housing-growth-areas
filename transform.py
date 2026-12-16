@@ -95,9 +95,12 @@ def normalize(feature, meta, source, layers, run_id):
     eligible = boolean(eligibility)
     name = (pick(props, 'TOWNNAMEMC', 'TOWNNAME') if kind == 'municipality_boundary' else
             pick(props, 'LONGNAME', 'SHORTNAME', 'RPC') if kind == 'rpc_boundary' else
+            pick(props, 'Municipality') if kind == 'municipal_planning' else
             pick(props, 'DIS_NAME', 'CommunityName', 'NAME', 'TOWNNAME', 'TOWN_NAME', 'MUNI'))
-    municipality = (pick(props, 'TOWNNAMEMC', 'TOWNNAME') if kind == 'municipality_boundary'
-                    else pick(props, 'TOWNNAME', 'TOWN_NAME', 'MUNI'))
+    municipality = (pick(props, 'TOWNNAMEMC', 'TOWNNAME') if kind == 'municipality_boundary' else
+                    pick(props, 'Town') if kind == 'municipal_planning' else
+                    pick(props, 'BASENAME') if kind == 'census_county_subdivision' else
+                    pick(props, 'TOWNNAME', 'TOWN_NAME', 'MUNI'))
     return dict(
         run_id=run_id, feature_id=f'{sid}:{oid}', source_id=sid, source_oid=str(oid),
         source_globalid=pick(props, 'GlobalID', 'GLOBALID'), kind=kind, category=category, rpc=rpc,
@@ -130,6 +133,11 @@ BOOL_COLUMNS = ['likely_eligible', 'zoning_bylaws', 'drinking_water', 'sewer_was
 JSON_COLUMNS = ['criteria_fields', 'raw_properties', 'decoded_properties', 'geometry_geojson']
 COLUMN_TYPES = {**{k: 'VARCHAR' for k in TEXT_COLUMNS},
                 **{k: 'BOOLEAN' for k in BOOL_COLUMNS}, **{k: 'JSON' for k in JSON_COLUMNS}}
+
+
+# Layers I–III: the dashboard table and the approved municipality crosswalk.
+INTERIM_TABLE_CATEGORIES = ('downtown_district', 'town_growth_development', 'village_center_buffer')
+INTERIM_TABLE_SQL = '(' + ', '.join(f"'{c}'" for c in INTERIM_TABLE_CATEGORIES) + ')'
 
 
 def initialize(con):
@@ -166,10 +174,15 @@ def initialize(con):
         FROM current_features f JOIN ingest_memberships m USING (run_id, feature_id)
         JOIN current_layers l USING (run_id, layer_id)''')
     views = {
-        'interim_areas': "kind = 'interim'",
+        'interim_areas': "kind = 'interim' AND category IN " + INTERIM_TABLE_SQL,
+        'interim_exemption_areas': "kind = 'interim'",
         'interim_downtown_district': "category = 'downtown_district'",
         'interim_town_growth_development': "category = 'town_growth_development'",
         'interim_village_center_buffer': "category = 'village_center_buffer'",
+        'interim_priority_housing_buffer': "category = 'priority_housing_buffer'",
+        'interim_transit_buffer': "category = 'transit_buffer'",
+        'municipal_planning_status': "kind = 'municipal_planning'",
+        'census_county_subdivisions': "kind = 'census_county_subdivision'",
         'tier1b_pre_application': "kind = 'tier' AND tier_code = '1B' AND map_stage = 'pre_application'",
         'tier1b_application': "kind = 'tier' AND tier_code = '1B' AND map_stage = 'application'",
         'tier_approved': "kind = 'tier' AND map_stage = 'approved'",
@@ -885,6 +898,184 @@ def prepare_housing_growth(db_path=DB_PATH, output=None, force=False):
     print(f'Prepared {len(document["blocks"]["features"])} housing growth blocks → {output}')
 
 
+# Interim exemption area by municipality
+
+def interim_qualifies(category, likely_eligible, rules=None):
+    """Apply the configured rule for each interim layer; never recalculate eligibility."""
+    rule = (rules or config.INTERIM_MUNICIPAL_RULES)['qualifying'].get(category)
+    if rule == 'likely_eligible':
+        return likely_eligible is True
+    if rule == 'whole_layer':
+        return True
+    raise ValueError(f'No qualifying rule for interim category {category!r}; add one to config.py')
+
+
+def interim_municipal_inputs(con):
+    rows = con.execute('''SELECT DISTINCT feature_id, category, likely_eligible, municipality,
+        ST_AsGeoJSON(geom) FROM interim_exemption_areas ORDER BY feature_id''').fetchall()
+    towns = con.execute('''SELECT geoid, municipality, ST_AsGeoJSON(geom)
+        FROM current_features WHERE kind='municipality_boundary' ORDER BY geoid''').fetchall()
+    stamp = {'schema_version': 1, 'snapshot_id': con.execute(
+        'SELECT run_id FROM latest_ingest_run').fetchone()[0], 'rules': config.INTERIM_MUNICIPAL_RULES,
+        'inputs_sha256': hashlib.sha256(json.dumps([rows, towns]).encode()).hexdigest()}
+    return stamp, rows, towns
+
+
+def negligible_reason(area, thin, reaches_core, rules):
+    if area < rules['minimum_part_m2']:
+        return 'area'
+    if thin:
+        return 'width'
+    if not reaches_core:
+        return 'border_edge'
+    return None
+
+
+def derive_interim_municipal(con, input_data=None):
+    """Merge interim exemption polygons, split them at town boundaries, drop negligible pieces.
+
+    Areas are measured in meters on the merged geometry, so overlapping layers
+    are counted once. Temporary tables never modify ingest data.
+    """
+    stamp, rows, towns = input_data if input_data is not None else interim_municipal_inputs(con)
+    rules = stamp['rules']
+    crs = rules['crs']
+    # A piece that vanishes under this inward buffer is narrower than minimum_width_m everywhere.
+    inset = rules['minimum_width_m'] / 2
+    con.execute('CREATE OR REPLACE TEMP TABLE im_towns (geoid VARCHAR, name VARCHAR, g GEOMETRY, core GEOMETRY)')
+    for geoid, name, geo in towns:
+        if geo is None:
+            raise ValueError(f'Missing municipality geometry: {name}')
+        con.execute('''INSERT INTO im_towns SELECT ?, ?, g, ST_Buffer(g, ?) FROM
+            (SELECT ST_MakeValid(ST_Transform(ST_GeomFromGeoJSON(?), 'EPSG:4326', ?, always_xy:=true)) g)''',
+            [geoid, name, -rules['boundary_band_m'], geo, crs])
+    con.execute('''CREATE OR REPLACE TEMP TABLE im_sources (source_index INTEGER, category VARCHAR,
+        qualifies BOOLEAN, source_valid BOOLEAN, g GEOMETRY)''')
+    audit = {'sources': [], 'missing_geometry': [], 'repairs': [], 'negligible_parts': []}
+    for index, (fid, category, eligible, label, geo) in enumerate(rows):
+        qualifies = interim_qualifies(category, eligible, rules)
+        audit['sources'].append(dict(feature_id=fid, category=category, likely_eligible=eligible,
+                                     source_municipality=label, qualifies=qualifies))
+        if geo is None:
+            audit['missing_geometry'].append(index)
+            continue
+        con.execute('''INSERT INTO im_sources SELECT ?, ?, ?, ST_IsValid(g),
+            ST_CollectionExtract(ST_MakeValid(g), 3) FROM
+            (SELECT ST_Transform(ST_GeomFromGeoJSON(?), 'EPSG:4326', ?, always_xy:=true) g)''',
+            [index, category, qualifies, geo, crs])
+    audit['repairs'] = [i for (i,) in con.execute(
+        'SELECT source_index FROM im_sources WHERE NOT source_valid ORDER BY source_index').fetchall()]
+
+    def town_pieces(predicate):
+        """Return (geoid, wkb, area, thin, reaches_core) for each piece of the merged selection."""
+        # DuckDB spatial crashes on ST_Union_Agg over zero rows.
+        if not con.execute(f'SELECT count(*) FROM im_sources WHERE {predicate}').fetchone()[0]:
+            return []
+        con.execute(f'''CREATE OR REPLACE TEMP TABLE im_union AS
+            SELECT ST_Union_Agg(g) g FROM im_sources WHERE {predicate}''')
+        con.execute('''CREATE OR REPLACE TEMP TABLE im_hits AS SELECT t.geoid, t.core,
+            ST_CollectionExtract(ST_Intersection(t.g, u.g), 3) g
+            FROM im_towns t, im_union u WHERE u.g IS NOT NULL AND ST_Intersects(t.g, u.g)''')
+        return con.execute('''SELECT h.geoid, ST_AsWKB(piece.geom), ST_Area(piece.geom),
+            ST_IsEmpty(ST_Buffer(piece.geom, -?)), ST_Intersects(piece.geom, h.core)
+            FROM im_hits h, unnest(ST_Dump(h.g)) pieces(piece)
+            WHERE ST_Area(piece.geom) > 0 ORDER BY h.geoid, ST_Area(piece.geom) DESC''', [inset]).fetchall()
+
+    def kept_areas(pieces):
+        totals = {}
+        for geoid, _, area, thin, core in pieces:
+            if negligible_reason(area, thin, core, rules) is None:
+                totals[geoid] = totals.get(geoid, 0) + area
+        return totals
+
+    qualifying = town_pieces('qualifies')
+    mapped = kept_areas(town_pieces('true'))
+    by_category = {category: kept_areas(town_pieces(f"qualifies AND category = '{category}'"))
+                   for category in rules['qualifying']}
+
+    con.execute('CREATE OR REPLACE TEMP TABLE im_kept (geoid VARCHAR, g GEOMETRY)')
+    negligible = {}
+    for geoid, wkb, area, thin, core in qualifying:
+        reason = negligible_reason(area, thin, core, rules)
+        if reason is None:
+            con.execute('INSERT INTO im_kept VALUES (?, ST_GeomFromWKB(?))', [geoid, wkb])
+            continue
+        negligible.setdefault(geoid, []).append(area)
+        lon, lat = con.execute('''SELECT ST_X(p), ST_Y(p) FROM (SELECT ST_Transform(
+            ST_PointOnSurface(ST_GeomFromWKB(?)), ?, 'EPSG:4326', always_xy:=true) p)''', [wkb, crs]).fetchone()
+        audit['negligible_parts'].append(dict(geoid=geoid, area_m2=area, reason=reason,
+                                              point=[round(lon, 6), round(lat, 6)]))
+    merged = con.execute('''SELECT k.geoid, ST_IsValid(u), ST_Area(u),
+        ST_AsGeoJSON(ST_Transform(u, ?, 'EPSG:4326', always_xy:=true)),
+        (SELECT list(DISTINCT s.source_index ORDER BY s.source_index) FROM im_sources s
+         WHERE s.qualifies AND ST_Intersects(s.g, u) AND ST_Area(ST_Intersection(s.g, u)) > 0)
+        FROM (SELECT geoid, ST_Union_Agg(g) u FROM im_kept GROUP BY geoid) k
+        ORDER BY k.geoid''', [crs]).fetchall()
+    names = dict(con.execute('SELECT geoid, name FROM im_towns').fetchall())
+    town_areas = dict(con.execute('SELECT geoid, ST_Area(g) FROM im_towns').fetchall())
+    features, sources_by_town = [], {}
+    for geoid, valid, area, geometry, source_indices in merged:
+        if not valid:
+            raise ValueError(f'Invalid derived interim exemption geometry: {names[geoid]}')
+        sources_by_town[geoid] = source_indices or []
+        features.append({'type': 'Feature', 'id': geoid, 'geometry': json.loads(geometry), 'properties': dict(
+            geoid=geoid, municipality=names[geoid], area_m2=area,
+            categories=[c for c in rules['qualifying'] if by_category[c].get(geoid, 0) > 0],
+            source_indices=source_indices or [])})
+    exemption = {f['id']: f['properties']['area_m2'] for f in features}
+    municipalities = [dict(
+        geoid=geoid, municipality=names[geoid], town_area_m2=town_areas[geoid],
+        exemption_area_m2=exemption.get(geoid, 0), mapped_area_m2=mapped.get(geoid, 0),
+        category_area_m2={c: by_category[c].get(geoid, 0) for c in rules['qualifying']},
+        source_indices=sources_by_town.get(geoid, []),
+        negligible_area_m2=sum(negligible.get(geoid, [])), negligible_parts=len(negligible.get(geoid, [])),
+    ) for geoid in sorted(names, key=lambda g: (names[g].casefold(), g))]
+
+    def towns_with(keep):
+        return {g for g, _, area, thin, core in qualifying if keep(area, thin, core)}
+    baseline = set(exemption)
+    sensitivity = {}
+    for label, keep in (
+        ('without_border_edge_rule', lambda a, t, c: a >= rules['minimum_part_m2'] and not t),
+        ('without_minimum_area', lambda a, t, c: not t and c),
+    ):
+        alternative = towns_with(keep)
+        sensitivity[label] = {'towns': len(alternative),
+                              'added': sorted(names[g] for g in alternative - baseline),
+                              'removed': sorted(names[g] for g in baseline - alternative)}
+    return {**stamp, 'areas': {'type': 'FeatureCollection', 'features': features},
+            'municipalities': municipalities, 'sensitivity': sensitivity, 'audit': audit}
+
+
+def load_interim_municipal(con, path=config.INTERIM_MUNICIPAL_PATH):
+    path = Path(path)
+    if not path.is_file():
+        raise ValueError('Missing interim exemption preparation; run make prepare.')
+    document = json.loads(path.read_text())
+    stamp, _, _ = interim_municipal_inputs(con)
+    if any(document.get(k) != v for k, v in stamp.items()):
+        raise ValueError('Stale interim exemption preparation; run make prepare.')
+    return document
+
+
+def prepare_interim_municipal(db_path=DB_PATH, output=None, force=False):
+    output = Path(output) if output else Path(db_path).parent / config.INTERIM_MUNICIPAL_PATH.name
+    if not Path(db_path).is_file():
+        raise ValueError('Restore the saved database first')
+    with duckdb.connect(str(db_path), read_only=True) as con:
+        con.execute('LOAD spatial')
+        con.execute('BEGIN TRANSACTION')
+        stamp, _, _ = interim_municipal_inputs(con)
+        if output.is_file() and not force:
+            saved = json.loads(output.read_text())
+            if all(saved.get(k) == v for k, v in stamp.items()):
+                return
+        document = derive_interim_municipal(con)
+        con.execute('COMMIT')
+    write_json(output, document)
+    print(f'Prepared interim exemption area for {len(document["areas"]["features"])} municipalities → {output}')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
@@ -899,6 +1090,7 @@ def main():
     prepare(args.db, args.memberships)
     prepare_tier(args.db, force=args.force)
     prepare_housing_growth(args.db, force=args.force)
+    prepare_interim_municipal(args.db, force=args.force)
 
 
 if __name__ == '__main__':

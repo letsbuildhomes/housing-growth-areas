@@ -63,8 +63,15 @@ class ArcGISTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'edited'):
                 arcgis.download('https://example.test', meta)
 
-    def test_excluded_layers_and_hidden_layers(self):
+    def test_interim_layers_planning_status_and_hidden_layers(self):
         layer = {'url': 'https://example.test/MapServer/8', 'visibility': False}
-        self.assertIsNone(select_layer('interim', ('IV.) Priority Housing Projects within Buffer',), layer))
         self.assertEqual(select_layer('interim', ('III.) Village Center & Buffer',), layer)['kind'], 'interim')
+        self.assertEqual(select_layer('interim', ('IV.) Priority Housing Projects within Buffer',), layer)['category'],
+                         'priority_housing_buffer')
+        self.assertEqual(select_layer('interim', ('V.) Urbanized Area within Transit Route Buffer',), layer)['category'],
+                         'transit_buffer')
+        planning = select_layer('interim', ('Reference Layers', 'Plans and Regulation Status'), layer)
+        self.assertEqual((planning['kind'], planning['stage']), ('municipal_planning', 'reference'))
+        self.assertIsNone(select_layer('interim', ('Reference Layers', 'Sewer Service Area'), layer))
+        self.assertIsNone(select_layer('interim', ('Designation Boundaries', 'Village Center (VC)'), layer))
 

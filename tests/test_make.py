@@ -25,7 +25,8 @@ root = pathlib.Path('.')
 with open('calls', 'a') as f: f.write(' '.join(sys.argv[1:]) + '\n')
 if sys.argv[1] == 'transform.py':
     assert '--force' in sys.argv
-    paths = ['data/municipality-memberships.json', 'data/tier1b-municipal.json', 'data/housing-growth.json']
+    paths = ['data/municipality-memberships.json', 'data/tier1b-municipal.json', 'data/housing-growth.json',
+             'data/interim-municipal.json']
     # Existing identical content deliberately keeps its old timestamp.
     for name in paths:
         p = root / name
@@ -33,7 +34,7 @@ if sys.argv[1] == 'transform.py':
     if (root / 'fail-prepare').exists(): sys.exit(1)
 elif '--export' in sys.argv:
     if (root / 'fail-export').exists(): sys.exit(1)
-    for name in ['manifest', 'interim-areas', 'map', 'tier1b', 'housing-growth']:
+    for name in ['manifest', 'interim-areas', 'map', 'tier1b', 'housing-growth', 'interim-municipal', 'town-status']:
         p = root / ('out/dashboard/data/' + name + '.json')
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text('exported')

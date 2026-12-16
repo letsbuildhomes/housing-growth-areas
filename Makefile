@@ -1,5 +1,5 @@
 UV = uv run python3
-PORT ?= 18000
+PORT ?= 8000
 HOST ?= 0.0.0.0
 WORKERS ?= 4
 SNAPSHOT ?=
@@ -16,8 +16,8 @@ build: export
 	$(MAKE) page
 
 DEPENDENCIES = pyproject.toml uv.lock Makefile
-PREPARED = data/municipality-memberships.json data/tier1b-municipal.json data/housing-growth.json
-EXPORTS = out/dashboard/data/manifest.json out/dashboard/data/interim-areas.json out/dashboard/data/map.json out/dashboard/data/tier1b.json out/dashboard/data/housing-growth.json
+PREPARED = data/municipality-memberships.json data/tier1b-municipal.json data/housing-growth.json data/interim-municipal.json
+EXPORTS = out/dashboard/data/manifest.json out/dashboard/data/interim-areas.json out/dashboard/data/map.json out/dashboard/data/tier1b.json out/dashboard/data/housing-growth.json out/dashboard/data/interim-municipal.json out/dashboard/data/town-status.json
 
 export: $(EXPORTS)
 
@@ -56,7 +56,7 @@ extract:
 	$(UV) extract.py --workers $(WORKERS)
 
 ingest:
-	$(UV) -c "from extract import capture; from transform import load_snapshot, prepare, prepare_tier, prepare_housing_growth; load_snapshot(capture(workers=$(WORKERS))); prepare(); prepare_tier(); prepare_housing_growth()"
+	$(UV) -c "from extract import capture; from transform import load_snapshot, prepare, prepare_tier, prepare_housing_growth, prepare_interim_municipal; load_snapshot(capture(workers=$(WORKERS))); prepare(); prepare_tier(); prepare_housing_growth(); prepare_interim_municipal()"
 
 # Pass a completed capture explicitly; never guess which snapshot to restore.
 transform:

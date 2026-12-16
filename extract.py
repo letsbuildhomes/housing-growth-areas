@@ -25,6 +25,13 @@ BOUNDARY_ITEMS = {
     'municipality_boundary': '3f464b0e1980450e9026430a635bff0a',
     'rpc_boundary': 'b311ad21d306477eb2bbefa95fe6460d',
 }
+# Census land and water area for each town (county subdivision). The service is
+# national, so the capture keeps only Vermont records.
+CENSUS_SOURCES = {
+    'census_county_subdivision': (
+        'https://tigerweb.geo.census.gov/arcgis/rest/services/TIGERweb/tigerWMS_Current/MapServer/22',
+        "STATE = '50'", ['Census TIGERweb', 'County Subdivisions (Vermont)']),
+}
 RPC_LABELS = {
     'Windham RC': 'WR', 'Two Rivers-Ottauquechee RC': 'TR',
     'Rutland Regional PC': 'RR', 'Northwest RPC': 'NW',
@@ -35,8 +42,11 @@ RPC_LABELS = {
 }
 INTERIM_KINDS = {
     'I.)': 'downtown_district', 'II.)': 'town_growth_development',
-    'III.)': 'village_center_buffer',
+    'III.)': 'village_center_buffer', 'IV.)': 'priority_housing_buffer',
+    'V.)': 'transit_buffer',
 }
+# ACCD's town plan and bylaw status, listed under the interim viewer's reference layers.
+PLANNING_STATUS_PATH = ('Reference Layers', 'Plans and Regulation Status')
 
 
 def source_id(url):
@@ -55,6 +65,9 @@ def select_layer(map_name, path, layer):
         return None
     title = path[-1]
     if map_name == 'interim':
+        if tuple(path) == PLANNING_STATUS_PATH:
+            return dict(kind='municipal_planning', category='municipal_planning',
+                        stage='reference', rpc=None)
         kind = next((v for k, v in INTERIM_KINDS.items() if title.startswith(k)), None)
         if not kind or len(path) != 1:
             return None
@@ -104,8 +117,14 @@ def discover():
                     map_definition=layer, **context,
                 ))
                 selected += 1
-        if selected == 0 or (name == 'interim' and selected != 3):
-            raise RuntimeError(f'Unexpected selected layer count for {name}: {selected}')
+        if selected == 0:
+            raise RuntimeError(f'No layers selected from the {name} viewer')
+        if name == 'interim':
+            found = sorted(l['category'] for l in layers if l['webmap_id'] in
+                           {d['itemId'] for d in maps})
+            wanted = sorted([*INTERIM_KINDS.values(), 'municipal_planning'])
+            if found != wanted:
+                raise RuntimeError(f'Interim viewer layers changed: expected {wanted}, found {found}')
 
     item = fetch_json(PORTAL + APPROVED_FLU_ITEM)
     service = fetch_json(item['url'])
@@ -144,6 +163,14 @@ def discover():
             map_definition=leaf, kind=kind, category=kind,
             stage='reference', rpc=None,
         ))
+    for kind, (url, where, path) in CENSUS_SOURCES.items():
+        leaf = fetch_json(url)
+        documents[kind + '_service'] = leaf
+        layers.append(dict(
+            layer_id=kind, source_id=source_id(url), url=url, path=path, webmap_id=None,
+            where=where, source_where=where, map_definition={'id': leaf.get('id'), 'name': leaf.get('name')},
+            kind=kind, category=kind, stage='reference', rpc=None,
+        ))
     return documents, layers
 
 
@@ -169,18 +196,22 @@ def capture(root=SNAPSHOT_ROOT, workers=4):
     documents, layers = discover()
     write_json(directory / 'map_documents.json', documents)
     sources = {layer['source_id']: layer['url'] for layer in layers}
+    # A source filter limits what is downloaded; '1=1' captures the whole layer.
+    source_filters = {layer['source_id']: layer.get('source_where', '1=1') for layer in layers}
 
     def capture_source(pair):
         sid, url = pair
         meta = fetch_json(url)
         if not meta.get('geometryType'):
             raise RuntimeError(f'Expected spatial layer: {url}')
-        collection = download(url, meta)
+        source_where = source_filters[sid]
+        collection = download(url, meta, where=source_where)
         oid = object_id_field(meta)
         all_ids = {f['properties'][oid] for f in collection['features']}
         memberships = {}
         for layer in (l for l in layers if l['source_id'] == sid):
-            ids = sorted(all_ids) if layer['where'] == '1=1' else query_ids(url, layer['where'])
+            ids = (sorted(all_ids) if layer['where'] in ('1=1', source_where)
+                   else query_ids(url, layer['where']))
             if not set(ids).issubset(all_ids):
                 raise RuntimeError(f'Map membership changed during capture: {url}')
             memberships[layer['layer_id']] = ids
@@ -189,7 +220,8 @@ def capture(root=SNAPSHOT_ROOT, workers=4):
         write_json(directory / (sid + '.geojson'), collection)
         write_json(directory / (sid + '_meta.json'), meta)
         print(f"  {meta['name']}: {len(all_ids)} features", flush=True)
-        return dict(source_id=sid, url=url, count=len(all_ids), memberships=memberships)
+        return dict(source_id=sid, url=url, where=source_where, count=len(all_ids),
+                    memberships=memberships)
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         captured = list(pool.map(capture_source, sources.items()))

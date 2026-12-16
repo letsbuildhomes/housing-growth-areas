@@ -20,9 +20,16 @@ are [approved FLU](https://www.arcgis.com/home/item.html?id=bf09ba3367404b88933b
 and [RPC boundaries](https://geodata.vermont.gov/datasets/b311ad21d306477eb2bbefa95fe6460d).
 VCGI's BNDHASH boundaries support general mapping; they are not legally definitive.
 
-Interim layers I–III include downtown districts, town/growth/development areas,
-and village centers with existing buffers. Layers IV–V (priority housing projects
-and urbanized transit buffers) are excluded. All published FLU types, submitted
+The interim viewer's five exemption layers are captured: I downtown districts,
+II town/growth/development areas, III village centers with existing buffers,
+IV priority housing projects within ½ mile of a downtown, growth center or
+neighborhood development area, and V urbanized areas within ¼ mile of transit.
+The dashboard table and approved municipality crosswalk use layers I–III. The
+viewer's reference layer [Plans and Regulation Status](https://anrmaps.vermont.gov/arcgis/rest/services/map_services/ACCD_OpenData/MapServer/6)
+(ACCD's town plan and bylaw records) and Census
+[county subdivisions](https://tigerweb.geo.census.gov/arcgis/rest/services/TIGERweb/tigerWMS_Current/MapServer/22),
+filtered to `STATE = '50'` for town land and water area, are also captured.
+All published FLU types, submitted
 and approved tier types, hamlet points, and the viewer's under-review Tier 1A
 source are retained. Parcels, infrastructure layers, flood zones, and basemaps
 are outside the research ingest.
@@ -49,7 +56,9 @@ columns are documented once below rather than repeated for every dataset.
 
 | If you want… | Start with |
 |---|---|
-| Interim areas, eligibility, and criteria | `interim_areas` |
+| Interim areas, eligibility, and criteria | `interim_areas` (layers I–III), `interim_exemption_areas` (I–V) |
+| Town zoning and subdivision bylaws | `municipal_planning_status` |
+| Town land and water area | `census_county_subdivisions` |
 | Proposed and approved Tier 1B geometry | `tier1b_pre_application`, `tier1b_application`, `tier_approved` |
 | Future land use geometry and classification | `flu_pre_application`, `flu_application`, `flu_approved` |
 | Municipality and RPC reference polygons | `municipal_boundaries`, `rpc_boundaries` |
@@ -208,10 +217,15 @@ performed by these views.
 
 | View | Current rows | Description / filter |
 |---|---:|---|
-| `interim_areas` | 319 | All three interim categories; `kind = 'interim'`. |
+| `interim_areas` | 319 | Interim layers I–III, the dashboard table population; `kind = 'interim'` and one of the three categories below. |
+| `interim_exemption_areas` | 382 | All five interim layers; `kind = 'interim'`. Count from capture `20261216T202241.450946Z`. |
 | `interim_downtown_district` | 25 | Downtown District Area; `category = 'downtown_district'`. |
 | `interim_town_growth_development` | 40 | Town/growth centers and development areas; `category = 'town_growth_development'`. |
 | `interim_village_center_buffer` | 254 | Village centers with their existing buffers; `category = 'village_center_buffer'`. |
+| `interim_priority_housing_buffer` | 62 | Priority housing projects within ½ mile of a downtown, growth center or neighborhood development area (layer IV); `category = 'priority_housing_buffer'`. December 16 count. |
+| `interim_transit_buffer` | 1 | One multipolygon: urbanized areas within ¼ mile of transit (layer V); `category = 'transit_buffer'`. No eligibility or criteria fields. December 16 count. |
+| `municipal_planning_status` | 268 | ACCD town plan and bylaw records: 256 towns, cities, gores and unorganized towns plus 12 villages; `kind = 'municipal_planning'`. December 16 count. |
+| `census_county_subdivisions` | 256 | Census county subdivisions for Vermont; `geoid` matches municipal boundary GEOIDs; `AREALAND`/`AREAWATER` in `raw_properties`. December 16 count. |
 | `tier1b_pre_application` | 407 | `kind = 'tier'`, `tier_code = '1B'`, `map_stage = 'pre_application'`. |
 | `tier1b_application` | 77 | `kind = 'tier'`, `tier_code = '1B'`, `map_stage = 'application'`. |
 | `tier_approved` | 59 | `kind = 'tier'`, `map_stage = 'approved'`. All tier types retained; currently all are `1B`. |
@@ -407,6 +421,22 @@ under-review Tier 1A source.
 These counts include copies across services, so they are not counts of distinct
 real-world defects. All 18,110 downloaded records were loaded; flagged and
 unmapped records were not discarded.
+
+### December 15–16, 2026
+
+Capture `20261216T202241.450946Z` holds 30,399 source features from 35 layer URLs.
+It adds interim layers IV (62 polygons, 61 likely eligible) and V (one
+multipolygon), ACCD's Plans and Regulation Status (268 records), and Census
+county subdivisions (256). Layers I–III are unchanged since October 5: the same
+319 records, geometry and eligibility flags; their last publisher edits date to
+October and November 2025. The viewer lists layer IV as expiring January 1, 2027
+and the other four layers January 1, 2028.
+
+Five of eleven regions have approved FLU and Tier 1B maps: Northwest (June 12),
+Rutland (July 30), Chittenden (July 31), Lamoille (September 21) and Bennington
+(November 16). Addison, Central Vermont, Mount Ascutney, Northeastern Vermont and
+Windham have applications with LURB status `RCV`; Two Rivers-Ottauquechee has only
+a pre-application map. Approved regions contain 90 of 256 towns.
 
 ## Municipality decisions
 
@@ -1043,3 +1073,66 @@ The export adds `municipalities[].municipality_area_m2`, measured from the saved
 municipal boundary in EPSG:32145 at export time, so growth hovers can give the
 Housing Growth Area share of a municipality. This additive field keeps schema 1;
 all 256 municipalities have an area.
+
+### Interim exemption area by municipality — December 16, 2026
+
+`data/interim-municipal.json` merges the interim exemption polygons and splits
+them at VCGI town boundaries. It answers which towns contain exemption area and
+how much, independently of the label-based memberships used by `map.json`.
+
+- **Qualifying polygons** follow `INTERIM_MUNICIPAL_RULES['qualifying']` in
+  `config.py`: layers I–IV count when the publisher flag `likely_eligible` is
+  true; layer V counts as published, because the viewer attaches no criteria to
+  it. A new interim category stops preparation until it has a rule.
+- **Merging** unions the qualifying polygons in EPSG:32145, so overlapping layers
+  are counted once. Invalid source geometry is repaired in memory with
+  `ST_MakeValid` and listed in the audit; stored geometry is unchanged.
+- **Negligible pieces** are dropped per town: smaller than 4,047 m² (1 acre),
+  narrower than 2 m everywhere, or lying entirely within 75 m of the town line
+  (a border edge; the same band as the Tier 1B assignment). Each dropped piece
+  is recorded with its area, reason and an interior point.
+- Per town the sidecar records the kept exemption area, the area of all mapped
+  polygons including those likely not eligible, the area per layer (layers can
+  overlap, so these do not sum to the total), contributing source indices, and
+  dropped area. `sensitivity` recounts towns without the border-edge rule and
+  without the minimum area.
+
+On the December 16 capture, 130 towns contain exemption area; 75 pieces were
+dropped (67 under 1 acre, 8 border edges totaling 16.7 acres). Without the
+border-edge rule Ryegate would be added; without the minimum area nothing changes.
+The 118 towns with a likely-eligible area under the approved memberships all
+appear. The other 12 contain only polygons labeled with a neighboring town:
+five village buffers and seven layer IV buffers crossing the town line (for
+example Fayston from Waitsfield and Panton from Vergennes). Those towns are flagged
+`exemption_from_neighbors_only`, since the neighbor's conditions, such as zoning,
+may not hold across the line.
+
+`interim-municipal.json` (schema 1) publishes the per-town geometry with the
+rules, source records, dropped pieces and sensitivity. `town-status.json`
+(schema 1) is the lightweight table, one row per town sorted by exemption area:
+
+| Field | Meaning |
+|---|---|
+| `exemption_area_m2`, `has_exemption` | Kept exemption area and whether it is above zero. |
+| `exemption_share_of_land` | Exemption area over Census land area. Exemption polygons can cover rivers and lakes, so this can exceed 1 (Winooski: 1.07). |
+| `exemption_share_of_town_area` | Exemption area over the VCGI town polygon, which includes water. |
+| `exemption_area_by_layer_m2`, `mapped_exemption_area_m2` | Area per layer, and area of all mapped polygons regardless of eligibility. |
+| `exemption_source_municipalities`, `exemption_from_neighbors_only` | Source labels of contributing polygons; true when none names the town (normalized labels, approved aliases, Rutland treated as Rutland City). |
+| `has_tier1b_approved`, `tier1b_approved_area_m2` | Prepared municipal Tier 1B area at the approved stage. |
+| `has_tier1b_mapped`, `tier1b_mapped_stage`, `tier1b_mapped_area_m2` | Tier 1B at the region's furthest published stage, as on the map. |
+| `status_approved_tier1b`, `status_mapped_tier1b` | `both`, `exemption_only`, `tier1b_only` or `neither`, using approved or mapped Tier 1B. |
+| `zoning`, `village_zoning` | ACCD's record for the town and for incorporated villages in it. |
+
+`zoning.bylaws` is `zoning`, `zoning_and_subdivision`, `subdivision_only`,
+`none_recorded`, or `unclear` when the record has a zoning adoption date but no
+bylaw type (Barton, Greensboro, Warner's Grant, Warren's Gore). `has_zoning` is
+null for `unclear`. Records match towns by FIPS6, and by name where FIPS6 is
+shared: ACCD files Essex Junction under Essex's FIPS6. ACCD last edited 33
+town records in 2021, so bylaw dates may lag local adoption. The
+interim layers' own `zoning_bylaws` criterion can disagree with ACCD: Vershire's
+village buffer is flagged likely eligible while ACCD records no bylaws.
+
+December 16 counts: approved Tier 1B gives 34 both, 96 exemption only, 5 Tier 1B
+only and 121 neither; mapped Tier 1B gives 62, 68, 7 and 119. ACCD records zoning
+for 196 towns, subdivision only for 6, no bylaws for 50 and conflicting entries
+for 4.

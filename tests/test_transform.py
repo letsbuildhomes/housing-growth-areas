@@ -391,3 +391,61 @@ class DatabaseTests(unittest.TestCase):
         }, 'geometry': None}, self.meta, source, [rpc_layer], 'r')
         self.assertEqual((rpc['rpc'], rpc['name']),
                          ('CC', 'Chittenden County Regional Planning Commission'))
+
+
+class InterimMunicipalTests(unittest.TestCase):
+    """Two 3 km towns side by side in EPSG:32145, split at x = 403000."""
+
+    def setUp(self):
+        self.con = duckdb.connect()
+        self.addCleanup(self.con.close)
+        self.con.execute('LOAD spatial')
+        self.con.execute("CREATE TABLE latest_ingest_run AS SELECT 'capture' run_id")
+        self.con.execute('''CREATE TABLE current_features(feature_id VARCHAR, geoid VARCHAR,
+            municipality VARCHAR, kind VARCHAR, geom GEOMETRY)''')
+        self.con.execute('''CREATE TABLE interim_exemption_areas(feature_id VARCHAR, category VARCHAR,
+            likely_eligible BOOLEAN, municipality VARCHAR, geom GEOMETRY)''')
+        for geoid, name, x in (('001', 'West', 400000), ('002', 'East', 403000)):
+            self.con.execute("INSERT INTO current_features VALUES (?, ?, ?, 'municipality_boundary', ?)",
+                             [geoid, geoid, name, None])
+            self.con.execute('UPDATE current_features SET geom = ' + self.wgs84(
+                self.rectangle(x, 150000, x + 3000, 153000)) + ' WHERE geoid = ?', [geoid])
+
+    @staticmethod
+    def rectangle(x, y, right, top):
+        return f'POLYGON(({x} {y},{right} {y},{right} {top},{x} {top},{x} {y}))'
+
+    @staticmethod
+    def wgs84(wkt):
+        return f"ST_Transform(ST_GeomFromText('{wkt}'), 'EPSG:32145', 'EPSG:4326', always_xy:=true)"
+
+    def add(self, fid, category, eligible, wkt):
+        self.con.execute(f'''INSERT INTO interim_exemption_areas
+            SELECT ?, ?, ?, 'West', {self.wgs84(wkt)}''', [fid, category, eligible])
+
+    def town(self, document, name):
+        return next(t for t in document['municipalities'] if t['municipality'] == name)
+
+    def test_merges_layers_drops_border_edges_and_keeps_real_crossings(self):
+        # Eligible village buffer reaching 40 m into East: a border edge, dropped.
+        self.add('village', 'village_center_buffer', True, self.rectangle(401000, 150500, 403040, 151500))
+        # Overlapping downtown inside West: merged, so overlap is counted once.
+        self.add('downtown', 'downtown_district', True, self.rectangle(401500, 150500, 402000, 151000))
+        # Transit buffer has no publisher flag and counts as published.
+        self.add('transit', 'transit_buffer', None, self.rectangle(403000, 152000, 403500, 152500))
+        # Likely not eligible: mapped but not exemption area.
+        self.add('not-eligible', 'village_center_buffer', False, self.rectangle(400200, 152200, 400700, 152700))
+        document = transform.derive_interim_municipal(self.con)
+        west, east = self.town(document, 'West'), self.town(document, 'East')
+        self.assertAlmostEqual(west['exemption_area_m2'], 2000 * 1000, delta=50)
+        self.assertAlmostEqual(west['category_area_m2']['downtown_district'], 500 * 500, delta=50)
+        self.assertAlmostEqual(west['mapped_area_m2'], 2000 * 1000 + 500 * 500, delta=50)
+        self.assertAlmostEqual(east['exemption_area_m2'], 500 * 500, delta=50)
+        self.assertEqual([p['reason'] for p in document['audit']['negligible_parts']], ['border_edge'])
+        self.assertEqual(document['sensitivity']['without_border_edge_rule']['added'], [])
+        self.assertEqual(sorted(f['id'] for f in document['areas']['features']), ['001', '002'])
+
+    def test_unknown_category_requires_a_configured_rule(self):
+        self.add('new', 'new_layer', True, self.rectangle(401000, 150500, 402000, 151500))
+        with self.assertRaisesRegex(ValueError, 'No qualifying rule'):
+            transform.derive_interim_municipal(self.con)

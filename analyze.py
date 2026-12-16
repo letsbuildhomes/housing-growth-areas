@@ -8,8 +8,8 @@ from pathlib import Path
 import tempfile
 
 import duckdb
-from config import ROOT, DB_PATH, DASHBOARD_DIR, EXPORT_DIR, MEMBERSHIP_PATH, MEMBERSHIP_VERSION, HOUSING_RULES
-from transform import load_prepared, MEMBERSHIP_BASIS
+from config import ALIASES, ROOT, DB_PATH, DASHBOARD_DIR, EXPORT_DIR, MEMBERSHIP_PATH, MEMBERSHIP_VERSION, HOUSING_RULES
+from transform import load_prepared, normalize_label, MEMBERSHIP_BASIS, INTERIM_TABLE_SQL
 
 
 # Read-only dataset queries
@@ -53,9 +53,9 @@ def export_interim(con):
     if len({a['feature_id'] for a in areas}) != len(areas):
         raise ValueError('Interim view contains duplicate source features; review layer membership.')
     groups = group_areas(areas)
-    sources = con.execute('''SELECT DISTINCT s.url FROM ingest_sources s
+    sources = con.execute(f'''SELECT DISTINCT s.url FROM ingest_sources s
         JOIN current_layers l USING (run_id, source_id)
-        WHERE l.kind = 'interim' ORDER BY s.url''').fetchall()
+        WHERE l.kind = 'interim' AND l.category IN {INTERIM_TABLE_SQL} ORDER BY s.url''').fetchall()
     return {
         'title': 'Interim Act 250 exemption areas',
         'source_view': 'interim_areas',
@@ -97,9 +97,10 @@ def export_map(con, memberships=None):
                               FROM current_features
                               WHERE kind = 'rpc_boundary'
                               ORDER BY name, feature_id''').fetchall()
-    sources = con.execute('''SELECT DISTINCT s.url
+    sources = con.execute(f'''SELECT DISTINCT s.url
         FROM ingest_sources s JOIN current_layers l USING (run_id, source_id)
-        WHERE l.kind IN ('interim', 'municipality_boundary', 'rpc_boundary')
+        WHERE (l.kind = 'interim' AND l.category IN {INTERIM_TABLE_SQL})
+           OR l.kind IN ('municipality_boundary', 'rpc_boundary')
         ORDER BY s.url''').fetchall()
     areas = [geojson_feature(row, area_fields) for row in area_rows]
     towns = [geojson_feature(row, town_fields) for row in town_rows]
@@ -381,8 +382,213 @@ def export_housing_growth(con):
             'source_urls': [row[0] for row in urls]}
 
 
+def prepared_path(con, name):
+    db_file = con.execute("SELECT path FROM duckdb_databases() WHERE database_name=current_database()").fetchone()[0]
+    return Path(db_file).parent / name
+
+
+def export_interim_municipal(con):
+    """Publish merged interim exemption area per town, separately from the town table."""
+    from transform import load_interim_municipal
+    document = load_interim_municipal(con, prepared_path(con, 'interim-municipal.json'))
+    audit = document.pop('audit')
+    source_urls = con.execute('''SELECT DISTINCT s.url FROM ingest_sources s
+        JOIN current_layers l USING (run_id, source_id)
+        WHERE l.kind IN ('interim', 'municipality_boundary') ORDER BY s.url''').fetchall()
+    fallbacks = {}
+    with duckdb.connect(':memory:') as display_con:
+        display_con.execute('LOAD spatial')
+        for feature in document['areas']['features']:
+            feature['geometry'], detail = simplify_display_geometry(display_con, feature['geometry'])
+            if detail['retained_parts'] or detail['feature_fallback']:
+                fallbacks[feature['id']] = detail
+    return {'title': 'Interim exemption area by municipality', 'schema_version': 1,
+            'source_view': 'prepared interim exemption area; merged layers I–V split at town boundaries',
+            'source_urls': [row[0] for row in source_urls], 'processing_rules': document['rules'],
+            'prepared_provenance': {'sidecar': 'data/interim-municipal.json',
+                                    'inputs_sha256': document['inputs_sha256']},
+            'display_simplification': {'rules': DISPLAY_SIMPLIFICATION,
+                                       'engine': 'DuckDB ' + duckdb.__version__, 'fallbacks': fallbacks},
+            'source_records': audit['sources'], 'negligible_parts': audit['negligible_parts'],
+            'sensitivity': document['sensitivity'],
+            'summary': {'municipalities': len(document['areas']['features']),
+                        'negligible_parts': len(audit['negligible_parts']),
+                        'repaired_sources': len(audit['repairs']),
+                        'missing_geometry': len(audit['missing_geometry'])},
+            'areas': document['areas']}
+
+
+def epoch_date(value):
+    if value is None:
+        return None
+    return datetime.fromtimestamp(value / 1000, timezone.utc).date().isoformat()
+
+
+ZONING_TYPES = {'Zoning': 'zoning', 'Both or unified regs': 'zoning_and_subdivision',
+                'Subdivision': 'subdivision_only', None: 'none_recorded'}
+
+
+def planning_record(raw, decoded):
+    """ACCD's recorded bylaws for one municipality, with dates as ISO strings."""
+    kind = decoded.get('Zoning_SubdivisionType')
+    if kind not in ZONING_TYPES:
+        raise ValueError(f'Unexpected Zoning_SubdivisionType: {kind!r}')
+    bylaws, has_zoning = ZONING_TYPES[kind], kind in ('Zoning', 'Both or unified regs')
+    if kind is None and raw.get('ZoningLatestAdopt') is not None:
+        # A zoning adoption date without a bylaw type: the record conflicts with itself.
+        bylaws, has_zoning = 'unclear', None
+    return {'name': raw.get('Municipality'), 'town_type': raw.get('TownType'),
+            'bylaws': bylaws, 'bylaws_label': kind, 'has_zoning': has_zoning,
+            'zoning_latest_adopted': epoch_date(raw.get('ZoningLatestAdopt')),
+            'subdivision_latest_adopted': epoch_date(raw.get('SubdivLatestAdopt')),
+            'town_plan_status': decoded.get('TownPlanStatus'),
+            'record_last_edited': epoch_date(raw.get('last_edited_date'))}
+
+
+STATUS_NAMES = {(True, True): 'both', (True, False): 'exemption_only',
+                (False, True): 'tier1b_only', (False, False): 'neither'}
+
+
+def export_town_status(con):
+    """One row per town: interim exemption area, Tier 1B, land area and recorded zoning."""
+    from transform import load_interim_municipal, tier_inputs
+    interim = load_interim_municipal(con, prepared_path(con, 'interim-municipal.json'))
+    tier_path = prepared_path(con, 'tier1b-municipal.json')
+    if not tier_path.is_file():
+        raise ValueError('Missing municipal Tier 1B preparation; run make prepare.')
+    tier = json.loads(tier_path.read_text())
+    stamp, _, _ = tier_inputs(con)
+    if any(tier.get(k) != v for k, v in stamp.items()):
+        raise ValueError('Stale municipal Tier 1B preparation; run make prepare.')
+    approved, mapped, mapped_stage = {}, {}, {}
+    for feature in tier['areas']['features']:
+        p = feature['properties']
+        if p['map_stage'] == 'approved':
+            approved[p['geoid']] = approved.get(p['geoid'], 0) + p['area_m2']
+        if tier['selected_stages'].get(p['rpc']) == p['map_stage']:
+            mapped[p['geoid']] = mapped.get(p['geoid'], 0) + p['area_m2']
+            mapped_stage[p['geoid']] = p['map_stage']
+
+    towns = {geoid: (fips, rpc) for geoid, fips, rpc in con.execute('''
+        SELECT t.geoid, t.raw_properties->>'FIPS6', r.rpc FROM current_features t
+        LEFT JOIN current_features r ON r.kind = 'rpc_boundary'
+            AND ST_Covers(r.geom, ST_PointOnSurface(t.geom))
+        WHERE t.kind = 'municipality_boundary' ORDER BY t.geoid''').fetchall()}
+    census = {geoid: (land, water) for geoid, land, water in con.execute('''
+        SELECT geoid, CAST(raw_properties->>'AREALAND' AS DOUBLE), CAST(raw_properties->>'AREAWATER' AS DOUBLE)
+        FROM census_county_subdivisions''').fetchall()}
+    planning, villages = [], {}
+    for raw, decoded in con.execute('''SELECT raw_properties, decoded_properties
+            FROM municipal_planning_status ORDER BY feature_id''').fetchall():
+        raw, decoded = json.loads(raw), json.loads(decoded)
+        record = planning_record(raw, decoded)
+        if raw.get('TownType') == 'Village':
+            villages.setdefault(str(raw.get('FIPS6')), []).append(record)
+        else:
+            planning.append((str(raw.get('FIPS6')), normalize_label(raw.get('Municipality')), record))
+
+    def town_planning(fips, name):
+        """Match ACCD's record by FIPS6, by name when FIPS6 is shared or absent."""
+        same_fips = [r for f, _, r in planning if f == fips]
+        if len(same_fips) == 1:
+            return {**same_fips[0], 'match': 'fips6'}
+        named = [r for f, n, r in planning if n == normalize_label(name)
+                 and (f == fips or not same_fips)]
+        if len(named) == 1:
+            return {**named[0], 'match': 'fips6_and_name' if same_fips else 'name'}
+        if same_fips or named:
+            raise ValueError(f'Ambiguous municipal planning record for {name} (FIPS6 {fips})')
+        return None
+
+    sources = interim['audit']['sources']
+
+    def source_towns(town):
+        """Source labels of the polygons in this town, and whether any names the town itself."""
+        labels = sorted({sources[i]['source_municipality'] or '' for i in town['source_indices']})
+        own = normalize_label(town['municipality'])
+        targets = {normalize_label(t) for label in labels
+                   for t in ALIASES.get(normalize_label(label), (label,))}
+        if 'rutland' in targets:
+            targets.add('rutland city')
+        return labels, own in targets
+
+    rows = []
+    for town in interim['municipalities']:
+        geoid = town['geoid']
+        if geoid not in towns or geoid not in census:
+            raise ValueError(f'Missing town boundary or Census land area for {town["municipality"]} ({geoid})')
+        fips, rpc = towns[geoid]
+        land, water = census[geoid]
+        has_exemption = town['exemption_area_m2'] > 0
+        labels, names_town = source_towns(town)
+        has_approved, has_mapped = approved.get(geoid, 0) > 0, mapped.get(geoid, 0) > 0
+        rows.append({
+            'geoid': geoid, 'municipality': town['municipality'], 'rpc': rpc,
+            'town_area_m2': town['town_area_m2'], 'land_area_m2': land, 'water_area_m2': water,
+            'exemption_area_m2': town['exemption_area_m2'],
+            'exemption_share_of_land': town['exemption_area_m2'] / land if land else None,
+            'exemption_share_of_town_area': town['exemption_area_m2'] / town['town_area_m2'],
+            'mapped_exemption_area_m2': town['mapped_area_m2'],
+            'exemption_area_by_layer_m2': town['category_area_m2'],
+            'exemption_source_count': len(town['source_indices']),
+            'exemption_source_municipalities': labels,
+            'exemption_from_neighbors_only': has_exemption and not names_town,
+            'has_exemption': has_exemption,
+            'tier1b_approved_area_m2': approved.get(geoid, 0), 'has_tier1b_approved': has_approved,
+            'tier1b_mapped_stage': mapped_stage.get(geoid), 'tier1b_mapped_area_m2': mapped.get(geoid, 0),
+            'has_tier1b_mapped': has_mapped,
+            'status_approved_tier1b': STATUS_NAMES[has_exemption, has_approved],
+            'status_mapped_tier1b': STATUS_NAMES[has_exemption, has_mapped],
+            'zoning': town_planning(fips, town['municipality']), 'village_zoning': villages.get(fips, []),
+        })
+    rows.sort(key=lambda r: (-r['exemption_area_m2'], r['municipality'].casefold()))
+    if len({r['geoid'] for r in rows}) != len(towns):
+        raise ValueError('Town table does not cover every municipality boundary')
+    missing_planning = sorted(r['municipality'] for r in rows if r['zoning'] is None)
+
+    def counts(key):
+        return {name: sum(r[key] == name for r in rows) for name in STATUS_NAMES.values()}
+    source_urls = con.execute('''SELECT DISTINCT s.url FROM ingest_sources s
+        JOIN current_layers l USING (run_id, source_id)
+        WHERE l.kind IN ('interim', 'tier', 'municipality_boundary', 'rpc_boundary',
+                         'census_county_subdivision', 'municipal_planning')
+        ORDER BY s.url''').fetchall()
+    return {
+        'title': 'Town interim exemption, Tier 1B and zoning status', 'schema_version': 1,
+        'source_view': 'prepared interim exemption area + prepared municipal Tier 1B + '
+                       'census_county_subdivisions + municipal_planning_status',
+        'source_urls': [row[0] for row in source_urls],
+        'definitions': {
+            'has_exemption': 'Merged interim exemption area (layers I–V) above the negligible-piece rules',
+            'exemption_share_of_land': 'exemption_area_m2 / Census land area; exemption area can include inland water',
+            'exemption_from_neighbors_only': 'Every polygon in the town is labeled with another municipality '
+                                             '(normalized labels and approved aliases); usually a buffer '
+                                             "crossing the town line. The neighbor's conditions, such as zoning, "
+                                             'may not hold in this town',
+            'has_tier1b_approved': 'Tier 1B area from the approved tier map',
+            'has_tier1b_mapped': "Tier 1B area at the region's furthest published stage",
+            'zoning': "ACCD Plans and Regulation Status; null when ACCD has no town record. "
+                      "has_zoning is null when the record has a zoning date but no bylaw type",
+        },
+        'sort': ['exemption_area_m2 descending', 'municipality A–Z'],
+        'summary': {
+            'towns': len(rows), 'with_exemption': sum(r['has_exemption'] for r in rows),
+            'with_exemption_from_neighbors_only': sum(r['exemption_from_neighbors_only'] for r in rows),
+            'with_tier1b_approved': sum(r['has_tier1b_approved'] for r in rows),
+            'with_tier1b_mapped': sum(r['has_tier1b_mapped'] for r in rows),
+            'status_approved_tier1b': counts('status_approved_tier1b'),
+            'status_mapped_tier1b': counts('status_mapped_tier1b'),
+            'zoning': {name: sum((r['zoning'] or {}).get('bylaws') == name for r in rows)
+                       for name in [*ZONING_TYPES.values(), 'unclear']},
+            'missing_planning_record': missing_planning,
+        },
+        'towns': rows,
+    }
+
+
 EXPORTERS = {'interim-areas': export_interim, 'map': export_map, 'tier1b': export_tier1b,
-             'housing-growth': export_housing_growth}
+             'housing-growth': export_housing_growth, 'interim-municipal': export_interim_municipal,
+             'town-status': export_town_status}
 
 
 def export_all(db_path=DB_PATH, output=EXPORT_DIR, memberships_path=MEMBERSHIP_PATH):
@@ -509,7 +715,7 @@ def status(db_path=DB_PATH):
             count(*) FILTER (WHERE likely_eligible = true),
             count(*) FILTER (WHERE likely_eligible = false),
             count(*) FILTER (WHERE likely_eligible IS NULL)
-            FROM interim_areas GROUP BY category ORDER BY category''').fetchall():
+            FROM interim_exemption_areas GROUP BY category ORDER BY category''').fetchall():
             print(f'  {row[0]}: {row[1]} total, {row[2]} likely eligible, '
                   f'{row[3]} likely not eligible, {row[4]} unknown')
         missing, invalid = con.execute('''SELECT count(*) FILTER (WHERE geom IS NULL),

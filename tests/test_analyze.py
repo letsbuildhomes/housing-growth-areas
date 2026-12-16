@@ -6,7 +6,7 @@ import unittest
 import duckdb
 
 from analyze import build
-from analyze import group_areas, export_all, export_map
+from analyze import group_areas, export_all, export_map, planning_record
 from transform import derive_memberships
 
 
@@ -90,7 +90,7 @@ class DashboardTests(unittest.TestCase):
             con.execute('CREATE TABLE current_features (feature_id VARCHAR, name VARCHAR, municipality VARCHAR, geoid VARCHAR, kind VARCHAR, rpc VARCHAR, geom GEOMETRY)')
             con.execute('CREATE TABLE interim_areas (feature_id VARCHAR, name VARCHAR, municipality VARCHAR, category VARCHAR, likely_eligible BOOLEAN, geom GEOMETRY)')
             con.execute('CREATE TABLE ingest_sources (run_id VARCHAR, source_id VARCHAR, url VARCHAR)')
-            con.execute('CREATE TABLE current_layers (run_id VARCHAR, source_id VARCHAR, kind VARCHAR)')
+            con.execute('CREATE TABLE current_layers (run_id VARCHAR, source_id VARCHAR, kind VARCHAR, category VARCHAR)')
             for index in range(4):
                 x = index * 10
                 con.execute("INSERT INTO current_features VALUES (?, ?, ?, ?, 'municipality_boundary', NULL, ST_GeomFromText(?))",
@@ -194,3 +194,20 @@ class DashboardTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class PlanningRecordTests(unittest.TestCase):
+    def test_bylaw_types_dates_and_conflicting_records(self):
+        raw = {'Municipality': 'Town', 'TownType': 'Town', 'ZoningLatestAdopt': 1700000000000,
+               'SubdivLatestAdopt': None, 'last_edited_date': None}
+        both = planning_record(raw, {'Zoning_SubdivisionType': 'Both or unified regs'})
+        self.assertEqual((both['bylaws'], both['has_zoning'], both['zoning_latest_adopted']),
+                         ('zoning_and_subdivision', True, '2023-11-14'))
+        subdivision = planning_record({**raw, 'ZoningLatestAdopt': None}, {'Zoning_SubdivisionType': 'Subdivision'})
+        self.assertEqual((subdivision['bylaws'], subdivision['has_zoning']), ('subdivision_only', False))
+        none = planning_record({**raw, 'ZoningLatestAdopt': None}, {'Zoning_SubdivisionType': None})
+        self.assertEqual((none['bylaws'], none['has_zoning']), ('none_recorded', False))
+        conflict = planning_record(raw, {'Zoning_SubdivisionType': None})
+        self.assertEqual((conflict['bylaws'], conflict['has_zoning']), ('unclear', None))
+        with self.assertRaisesRegex(ValueError, 'Zoning_SubdivisionType'):
+            planning_record(raw, {'Zoning_SubdivisionType': 'Form-based'})

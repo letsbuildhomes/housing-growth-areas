@@ -43,9 +43,9 @@ def query_ids(url, where='1=1'):
     return sorted(ids)
 
 
-def download(url, meta, batch_size=100):
+def download(url, meta, batch_size=100, where='1=1'):
     oid = object_id_field(meta)
-    ids = query_ids(url)
+    ids = query_ids(url, where)
 
     def batch(requested):
         try:
@@ -80,7 +80,7 @@ def download(url, meta, batch_size=100):
         features.extend(batch(ids[start:start + size]))
         if len(features) % 1000 == 0:
             print(f"  {meta.get('name', url)}: downloaded {len(features)}/{len(ids)}", flush=True)
-    if ids != query_ids(url):
+    if ids != query_ids(url, where):
         raise RuntimeError(f'Source IDs changed during download; rerun: {url}')
     after = fetch_json(url)
     if meta.get('editingInfo') != after.get('editingInfo'):
